@@ -4,6 +4,7 @@ import * as RifaTypes from "../types/rifa.types.js";
 import { ConflictError, MissingParamsError, NotFoundError } from "../utils/errors.js";
 import type ResponseType from "../types/response.type.js";
 import { Types, Document } from "mongoose";
+import { escaparRegex } from "../utils/regex.js";
 
 const TOTAL_NUMEROS = 500;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -377,8 +378,6 @@ export const excluirRifaService = async (claimedNumber: unknown, forcar = false)
 
 const ABERTOS: RifaTypes.StatusPedido[] = ["RESERVADO", "AGUARDANDO_PAGAMENTO"];
 
-/** Escapa o texto da busca: ele vira regex, e regex vinda do navegador não pode ser executada. */
-const escaparRegex = (texto: string) => texto.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 export interface PedidoAdmin {
     pedidoId: string;

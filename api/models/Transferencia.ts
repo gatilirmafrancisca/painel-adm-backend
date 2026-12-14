@@ -15,7 +15,11 @@ export interface ITransferencia extends Document {
     emailDoador?: string;
     descricao?: string;
     mercadoPagoId?: string;
+    /** Clique do Google Ads que trouxe a doação. Gravado uma vez só, pelo sync. */
+    gclid?: string;
     dataConfirmacao: Date;
+    createdAt?: Date;
+    updatedAt?: Date;
 
 }
 
@@ -45,9 +49,15 @@ const TransferenciaSchema: Schema<ITransferencia> = new mongoose.Schema({
   
     // Controle do Gateway de Pagamento
     mercadoPagoId: { type: String, required: false, unique: true, sparse: true }, 
+    // Atribuição do Google Ads (validado por GCLID_REGEX antes do save)
+    gclid: { type: String, required: false, trim: true, maxlength: 500 },
     dataConfirmacao: { type: Date, required: true }
 
 }, { timestamps: true });
+
+// Listagem paginada do financeiro (ordem padrão) e filtro exato por gclid.
+TransferenciaSchema.index({ dataConfirmacao: -1, _id: -1 });
+TransferenciaSchema.index({ gclid: 1 }, { sparse: true });
 
 const Transferencia : Model<ITransferencia> = model("Transferencia", TransferenciaSchema);
 export default Transferencia;
