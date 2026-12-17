@@ -1,6 +1,7 @@
 import { ITransferencia } from "../models/Transferencia.js";
 import * as FinanceTypes from "../types/transferencias.types.js";
-import { MissingParamsError, InvalidEnumError } from "./errors.js";
+import { MissingParamsError, InvalidEnumError, ConflictError } from "./errors.js";
+import { escaparRegex } from "./regex.js";
 import { codigoUtmValido, codigosUtm } from "../services/utm.service.js";
 import { CAMPANHA_RIFA, type UtmCategoria } from "../types/utm.types.js";
 import { Types } from "mongoose";
@@ -44,6 +45,9 @@ const validateEnumField = <T extends readonly string[]>(
     fieldLabel: string,
     allowedValues: T,
 ): T[number] => {
+    if (value !== undefined && value !== null && typeof value !== "string") {
+        throw new InvalidEnumError(`${fieldLabel} inválido. Valores permitidos: ${allowedValues.join(", ")}.`);
+    }
     const normalized = validateStringField(value, fieldLabel);
     if (!allowedValues.includes(normalized)) {
         throw new InvalidEnumError(`${fieldLabel} inválido '${normalized}'. Valores permitidos: ${allowedValues.join(", ")}.`);
@@ -70,6 +74,25 @@ const parseDateFormValue = (value: any): Date | undefined => {
     return isNaN(parsed.getTime()) ? undefined : parsed;
 };
 
+const DIA_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * "YYYY-MM-DD" (campo de data do formulário) vira meio-dia de Brasília
+ * (15:00Z), para a data não "voltar um dia" em nenhum fuso. Outro formato
+ * devolve undefined e segue o parse normal (ISO completo).
+ */
+export const lerDiaMeioDia = (value: unknown): Date | undefined => {
+    if (typeof value !== "string") return undefined;
+    const partes = DIA_REGEX.exec(value.trim());
+    if (!partes) return undefined;
+    const [ano, mes, dia] = [Number(partes[1]), Number(partes[2]), Number(partes[3])];
+    const data = new Date(Date.UTC(ano, mes - 1, dia, 15));
+    if (data.getUTCFullYear() !== ano || data.getUTCMonth() !== mes - 1 || data.getUTCDate() !== dia) {
+        throw new MissingParamsError("O campo 'Data' deve ser uma data válida.");
+    }
+    return data;
+};
+
 export const normalizarDadosTransferencia = (data: Partial<ITransferencia> & Record<string, any>): Partial<ITransferencia> => {
     const rawData = data as Record<string, any>;
     const normalizedData: Partial<ITransferencia> & Record<string, any> = { ...data };
@@ -89,15 +112,23 @@ export const normalizarDadosTransferencia = (data: Partial<ITransferencia> & Rec
     }
 
     if (hasOwnField(rawData, "dataConfirmacao") && !isEmptyValue(rawData.dataConfirmacao)) {
-        const dataConfConvertida = parseDateFormValue(rawData.dataConfirmacao);
+        const dataConfConvertida = lerDiaMeioDia(rawData.dataConfirmacao) ?? parseDateFormValue(rawData.dataConfirmacao);
         normalizedData.dataConfirmacao = dataConfConvertida !== undefined 
             ? dataConfConvertida 
             : rawData.dataConfirmacao;
     }
 
+    // UTM vazia: a chave sai do objeto. Com `undefined` ela continuava
+    // presente (o PATCH recusava) e o save do re-sync virava $unset.
     for (const field of ["utmSource", "utmMedium", "utmCampaign"] as const) {
-        if (isEmptyValue(rawData[field])) {
-            normalizedData[field] = undefined;
+        if (!hasOwnField(rawData, field)) continue;
+        const valor = rawData[field];
+        if (isEmptyValue(valor) || (typeof valor === "string" && valor.trim() === "")) {
+            delete normalizedData[field];
+        } else if (typeof valor !== "string") {
+            throw new MissingParamsError(`O campo '${field}' deve ser texto.`);
+        } else {
+            normalizedData[field] = valor.trim();
         }
     }
 
@@ -140,12 +171,14 @@ export const montarFiltrosTransferencia = async (query: any): Promise<Record<str
         }
     }
 
-    if (query.nomeDoador) {
-        filters.nomeDoador = { $regex: String(query.nomeDoador).trim(), $options: "i" };
+    // Texto escapado: a busca vira regex e regex vinda do navegador não pode ser executada.
+    if (typeof query.nomeDoador === "string" && query.nomeDoador.trim()) {
+        filters.nomeDoador = { $regex: escaparRegex(query.nomeDoador.trim().slice(0, 100)), $options: "i" };
     }
 
     // Convertido para ObjectId para funcionar também no aggregate (que não faz cast)
-    if (query.gatoId && Types.ObjectId.isValid(query.gatoId)) {
+    // Só 24 hex: isValid também aceita qualquer texto de 12 caracteres.
+    if (typeof query.gatoId === "string" && /^[a-f0-9]{24}$/i.test(query.gatoId)) {
         filters.gatoId = new Types.ObjectId(String(query.gatoId));
     }
 
@@ -171,9 +204,15 @@ export const montarFiltrosTransferencia = async (query: any): Promise<Record<str
     return filters;
 };
 
+export type OrigemTransferencia = "sync" | "manual";
+
 export interface OpcoesValidacao {
+    /** Quem está gravando. Padrão "manual" (o caminho mais restrito). */
+    origem?: OrigemTransferencia;
     /** Sincronização do Mercado Pago: UTM desconhecida ou inativa não impede o registro. */
     tolerarUtmDesconhecida?: boolean;
+    /** Sincronização do Mercado Pago: gclid malformado é descartado (com aviso) em vez de 400. */
+    tolerarGclidInvalido?: boolean;
 }
 
 export const validarParametros = async (data: ITransferencia, opcoes: OpcoesValidacao = {}): Promise<any> => {
@@ -232,19 +271,207 @@ export const validarParametros = async (data: ITransferencia, opcoes: OpcoesVali
     }
 };
 
+
+// ---------- Criação (sync e manual) ----------
+
+/** Campos do modelo que um lançamento pode trazer. _id, createdAt etc. nunca passam. */
+const CAMPOS_MODELO = [
+    "valor", "tipo", "metodoPagamento", "status",
+    "utmSource", "utmMedium", "utmCampaign",
+    "gatoId", "nomeDoador", "emailDoador", "descricao", "dataConfirmacao",
+] as const;
+
+/** Só o sync do Mercado Pago grava estes. No manual eles dão 400. */
+const CAMPOS_SO_SYNC = ["mercadoPagoId", "gclid"] as const;
+
+export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+
+const ehObjetoSimples = (valor: unknown): valor is Record<string, unknown> =>
+    valor !== null && typeof valor === "object" && !Array.isArray(valor);
+
+/**
+ * Texto opcional: precisa ser string; vazio vira undefined. Acima do limite
+ * dá 400, ou é cortado quando `cortar` (sync: o pagamento já aconteceu).
+ */
+const lerTextoOpcional = (valor: unknown, campo: string, maximo: number, cortar = false): string | undefined => {
+    if (valor === undefined || valor === null) return undefined;
+    if (typeof valor !== "string") {
+        throw new MissingParamsError(`O campo '${campo}' deve ser texto.`);
+    }
+    const texto = valor.trim();
+    if (!texto) return undefined;
+    if (texto.length > maximo) {
+        if (cortar) return texto.slice(0, maximo);
+        throw new MissingParamsError(`O campo '${campo}' aceita no máximo ${maximo} caracteres.`);
+    }
+    return texto;
+};
+
+/** Valor de lançamento feito no painel: maior que zero, até 2 casas e até R$ 10 milhões. */
+const validarValorManual = (valor: unknown): number => {
+    if (typeof valor === "boolean" || isEmptyValue(valor) || (typeof valor !== "number" && typeof valor !== "string")) {
+        throw new MissingParamsError("O campo 'Valor' deve ser um número válido.");
+    }
+    const numero = typeof valor === "number" ? valor : Number(String(valor).trim());
+    if (!Number.isFinite(numero) || numero <= 0) {
+        throw new MissingParamsError("O campo 'Valor' deve ser maior que zero.");
+    }
+    if (Math.abs(Math.round(numero * 100) - numero * 100) > 1e-6) {
+        throw new MissingParamsError("O campo 'Valor' aceita no máximo 2 casas decimais.");
+    }
+    if (numero > FinanceTypes.VALOR_MAXIMO) {
+        throw new MissingParamsError("O campo 'Valor' passou do máximo permitido.");
+    }
+    return Math.round(numero * 100) / 100;
+};
+
+const validarMetodoManual = (valor: unknown): FinanceTypes.MetodoPagamentoType => {
+    const metodo = validateEnumField(valor, "Método de Pagamento", FinanceTypes.METODOPAGAMENTOTYPE);
+    if (!(FinanceTypes.METODOS_MANUAIS as readonly string[]).includes(metodo)) {
+        throw new InvalidEnumError(`Lançamentos manuais aceitam só ${FinanceTypes.METODOS_MANUAIS.join(", ")}. Mercado Pago entra sozinho pela sincronização.`);
+    }
+    return metodo;
+};
+
+const validarGatoId = (valor: unknown): Types.ObjectId => {
+    if (typeof valor !== "string" || !OBJECT_ID_REGEX.test(valor)) {
+        throw new MissingParamsError("O campo 'gatoId' deve ser um ID de MongoDB válido.");
+    }
+    return new Types.ObjectId(valor);
+};
+
+/**
+ * Monta os dados de um lançamento novo a partir do corpo da requisição:
+ * whitelist por origem, tipos conferidos (fecha a injeção de operador via
+ * mercadoPagoId) e gclid validado antes de chegar ao Mongoose. Depois disso
+ * ainda passa por validarParametros (obrigatórios, enums e UTM).
+ */
+export const prepararDadosTransferencia = (data: unknown, opcoes: OpcoesValidacao = {}): Record<string, any> => {
+    if (!ehObjetoSimples(data)) {
+        throw new MissingParamsError("Corpo da requisição inválido.");
+    }
+    const origem = opcoes.origem ?? "manual";
+    const sync = origem === "sync";
+
+    if (!sync) {
+        for (const campo of CAMPOS_SO_SYNC) {
+            if (hasOwnField(data, campo)) {
+                throw new MissingParamsError(`O campo '${campo}' não pode ser enviado num lançamento manual.`);
+            }
+        }
+    }
+
+    const permitidos: readonly string[] = sync ? [...CAMPOS_MODELO, ...CAMPOS_SO_SYNC] : CAMPOS_MODELO;
+    const selecionados: Record<string, any> = {};
+    for (const campo of permitidos) {
+        if (hasOwnField(data, campo)) selecionados[campo] = data[campo];
+    }
+
+    const dados: Record<string, any> = normalizarDadosTransferencia(selecionados);
+
+    // Textos: só string, com limite. Nome vazio vira "Anônimo" antes de
+    // validarParametros (que exige o campo).
+    const nome = lerTextoOpcional(dados.nomeDoador, "nomeDoador", FinanceTypes.TAMANHO_MAXIMO.nomeDoador, sync);
+    dados.nomeDoador = nome ?? "Anônimo";
+
+    const descricao = lerTextoOpcional(dados.descricao, "descricao", FinanceTypes.TAMANHO_MAXIMO.descricao, sync);
+    if (descricao) dados.descricao = descricao;
+    else delete dados.descricao;
+
+    if (sync) {
+        // E-mail do pagador do Mercado Pago: se vier estranho, fica de fora (o pagamento já aconteceu).
+        let email: string | undefined;
+        try {
+            email = lerTextoOpcional(dados.emailDoador, "emailDoador", FinanceTypes.TAMANHO_MAXIMO.emailDoador);
+        } catch (erro) {
+            if (typeof dados.emailDoador !== "string") throw erro;
+            email = undefined;
+        }
+        if (email && EMAIL_REGEX.test(email)) dados.emailDoador = email;
+        else delete dados.emailDoador;
+    } else {
+        const email = lerTextoOpcional(dados.emailDoador, "emailDoador", FinanceTypes.TAMANHO_MAXIMO.emailDoador);
+        if (email && !EMAIL_REGEX.test(email)) {
+            throw new MissingParamsError("O campo 'emailDoador' não parece um e-mail válido.");
+        }
+        if (email) dados.emailDoador = email;
+        else delete dados.emailDoador;
+    }
+
+    if (isEmptyValue(dados.gatoId)) delete dados.gatoId;
+    else dados.gatoId = validarGatoId(dados.gatoId);
+
+    if (!sync) {
+        if (!isEmptyValue(dados.valor)) dados.valor = validarValorManual(selecionados.valor);
+        if (!isEmptyValue(dados.metodoPagamento)) dados.metodoPagamento = validarMetodoManual(dados.metodoPagamento);
+        return dados;
+    }
+
+    // Valor e data do sync: tipos exatos (o MP manda número e string ISO).
+    // Sem isso, um array como [5] passaria por Number() e chegaria ao Mongoose.
+    if (typeof selecionados.valor !== "number" || !Number.isFinite(selecionados.valor)) {
+        throw new MissingParamsError("O campo 'valor' deve ser um número.");
+    }
+    if (typeof selecionados.dataConfirmacao !== "string") {
+        throw new MissingParamsError("O campo 'dataConfirmacao' deve ser uma data em texto.");
+    }
+
+    // mercadoPagoId: string no formato do MP. Objeto ({"$ne": null}) dá 400.
+    if (isEmptyValue(dados.mercadoPagoId)) {
+        delete dados.mercadoPagoId;
+    } else if (typeof dados.mercadoPagoId !== "string" || !FinanceTypes.MERCADOPAGO_ID_REGEX.test(dados.mercadoPagoId)) {
+        throw new MissingParamsError("O campo 'mercadoPagoId' é inválido.");
+    }
+
+    // gclid: vazio ou null some (comGclid=false filtra por $exists: false).
+    const gclid = dados.gclid;
+    if (isEmptyValue(gclid) || (typeof gclid === "string" && gclid.trim() === "")) {
+        delete dados.gclid;
+    } else if (typeof gclid === "string" && FinanceTypes.GCLID_REGEX.test(gclid.trim())) {
+        dados.gclid = gclid.trim();
+    } else if (opcoes.tolerarGclidInvalido) {
+        console.warn("[financeiro] gclid inválido descartado.", { mercadoPagoId: dados.mercadoPagoId ?? "N/A" });
+        delete dados.gclid;
+    } else {
+        throw new MissingParamsError("O campo 'gclid' é inválido.");
+    }
+
+    return dados;
+};
+
+// ---------- Edição (PATCH) ----------
+
 const ALLOWED_PATCH_FIELDS = new Set([
+    "tipo",
     "valor",
     "metodoPagamento",
     "status",
     "nomeDoador",
     "emailDoador",
     "descricao",
-    "dataConfirmacao"
+    "dataConfirmacao",
+    "gatoId",
 ]);
 
-export const validatePatchParams = async (data: Partial<ITransferencia>): Promise<Partial<ITransferencia>> => {
-    const payload = data as Record<string, any>;
-    const keys = Object.keys(payload);
+/** Lançamentos do Mercado Pago: o resto seria sobrescrito pelo próximo aviso do MP. */
+const CAMPOS_EDITAVEIS_MP = new Set(["descricao", "gatoId"]);
+
+export const MENSAGEM_EDICAO_MP = "Lançamentos do Mercado Pago só permitem editar descrição e gato.";
+
+/**
+ * Valida o corpo do PATCH. Campo desconhecido dá 400; num lançamento do
+ * Mercado Pago, campo fora de descrição/gato dá 409. emailDoador, descricao
+ * e gatoId vazios (ou null) voltam como undefined: o campo é apagado.
+ */
+export const validatePatchParams = async (
+    data: unknown,
+    { mercadoPago = false }: { mercadoPago?: boolean } = {},
+): Promise<Record<string, any>> => {
+    if (!ehObjetoSimples(data)) {
+        throw new MissingParamsError("Corpo da requisição inválido.");
+    }
+    const keys = Object.keys(data);
 
     if (keys.length === 0) {
         throw new MissingParamsError("Nenhum dado foi fornecido para atualização.");
@@ -252,37 +479,64 @@ export const validatePatchParams = async (data: Partial<ITransferencia>): Promis
 
     for (const key of keys) {
         if (!ALLOWED_PATCH_FIELDS.has(key)) {
-            throw new MissingParamsError(`O campo '${key}' não é permitido na atualização.`);
+            throw new MissingParamsError(`O campo '${key.slice(0, 40)}' não é permitido na atualização.`);
         }
     }
 
-    if (hasOwnField(payload, "valor")) {
-        payload.valor = validateNumberField(payload.valor, "valor");
+    if (mercadoPago && keys.some((key) => !CAMPOS_EDITAVEIS_MP.has(key))) {
+        throw new ConflictError(MENSAGEM_EDICAO_MP);
     }
 
-    if (hasOwnField(payload, "dataConfirmacao") && !isEmptyValue(payload.dataConfirmacao)) {
-        payload.dataConfirmacao = validateDateField(payload.dataConfirmacao, "dataConfirmacao");
+    const payload: Record<string, any> = {};
+
+    if (hasOwnField(data, "tipo")) {
+        payload.tipo = validateEnumField(data.tipo, "Tipo", FinanceTypes.TIPOMOVIMENTACAOTYPE);
     }
 
-    if (hasOwnField(payload, "nomeDoador")) {
-        payload.nomeDoador = validateStringField(payload.nomeDoador, "nomeDoador");
+    if (hasOwnField(data, "valor")) {
+        payload.valor = validarValorManual(data.valor);
     }
 
-    if (hasOwnField(payload, "emailDoador") && !isEmptyValue(payload.emailDoador)) {
-        payload.emailDoador = validateStringField(payload.emailDoador, "emailDoador");
+    if (hasOwnField(data, "dataConfirmacao")) {
+        const dia = lerDiaMeioDia(data.dataConfirmacao);
+        payload.dataConfirmacao = dia ?? validateDateField(
+            typeof data.dataConfirmacao === "string" ? data.dataConfirmacao : undefined,
+            "dataConfirmacao",
+        );
     }
 
-    if (hasOwnField(payload, "descricao") && !isEmptyValue(payload.descricao)) {
-        payload.descricao = validateStringField(payload.descricao, "descricao");
+    if (hasOwnField(data, "nomeDoador")) {
+        payload.nomeDoador = lerTextoOpcional(data.nomeDoador, "nomeDoador", FinanceTypes.TAMANHO_MAXIMO.nomeDoador) ?? "Anônimo";
     }
 
-    if (hasOwnField(payload, "metodoPagamento")) {
-        payload.metodoPagamento = validateEnumField(payload.metodoPagamento, "Método de Pagamento", FinanceTypes.METODOPAGAMENTOTYPE);
+    if (hasOwnField(data, "emailDoador")) {
+        const email = lerTextoOpcional(data.emailDoador, "emailDoador", FinanceTypes.TAMANHO_MAXIMO.emailDoador);
+        if (email && !EMAIL_REGEX.test(email)) {
+            throw new MissingParamsError("O campo 'emailDoador' não parece um e-mail válido.");
+        }
+        payload.emailDoador = email;
     }
 
-    if (hasOwnField(payload, "status")) {
-        payload.status = validateEnumField(payload.status, "Status", FinanceTypes.STATUSFINANCEIROTYPE);
+    if (hasOwnField(data, "descricao")) {
+        payload.descricao = lerTextoOpcional(data.descricao, "descricao", FinanceTypes.TAMANHO_MAXIMO.descricao);
+        // Num lançamento do MP, apagar a descrição não duraria: o próximo aviso
+        // do Mercado Pago gravaria a descrição dele de novo.
+        if (mercadoPago && !payload.descricao) {
+            throw new MissingParamsError("Lançamentos do Mercado Pago precisam de uma descrição: edite o texto em vez de apagar.");
+        }
     }
 
-    return payload as Partial<ITransferencia>;
+    if (hasOwnField(data, "gatoId")) {
+        payload.gatoId = isEmptyValue(data.gatoId) ? undefined : validarGatoId(data.gatoId);
+    }
+
+    if (hasOwnField(data, "metodoPagamento")) {
+        payload.metodoPagamento = validarMetodoManual(data.metodoPagamento);
+    }
+
+    if (hasOwnField(data, "status")) {
+        payload.status = validateEnumField(data.status, "Status", FinanceTypes.STATUSFINANCEIROTYPE);
+    }
+
+    return payload;
 };

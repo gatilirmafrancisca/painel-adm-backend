@@ -1,8 +1,12 @@
 import { Request, Response, NextFunction } from "express";
-import { ITransferencia } from "../models/Transferencia.js";
 import * as financeiroService from "../services/financeiro.service.js"
+import { CONTENT_TYPE_XLSX, exportarFinanceiroXlsxService } from "../services/financeiroExportacao.service.js";
+import type ResponseType from "../types/response.type.js";
 
-export const criarTransferencia = async(req: Request<any, any, ITransferencia> , res: Response, next: NextFunction) => {
+// Respostas do financeiro carregam dados de doadores: nunca vão para cache.
+const responder = (res: Response, r: ResponseType) => res.set("Cache-Control", "no-store").status(r.status).json({ message: r.message, data: r.data });
+
+export const criarTransferencia = async(req: Request, res: Response, next: NextFunction) => {
 
     try {
         
@@ -10,8 +14,9 @@ export const criarTransferencia = async(req: Request<any, any, ITransferencia> ,
             return res.status(401).json( {message: "Unathorized."} );
         }
 
-        const resposta = await financeiroService.criarTransferenciaService(req.body, req);
-        return res.status(resposta.status).json({ message: resposta.message, data: resposta.data });
+        // Lançamento manual (Admin): nunca grava mercadoPagoId nem gclid.
+        const resposta = await financeiroService.criarTransferenciaService(req.body, req, { origem: "manual" });
+        return responder(res, resposta);
     }
     catch (error) {
 
@@ -20,11 +25,15 @@ export const criarTransferencia = async(req: Request<any, any, ITransferencia> ,
     }
 }
 
-export const sincronizarMercadoPago = async(req: Request<any, any, ITransferencia>, res: Response, next: NextFunction) => {
+export const sincronizarMercadoPago = async(req: Request, res: Response, next: NextFunction) => {
     try {
-        // Pagamento já feito no Mercado Pago: a UTM nunca impede o registro.
-        const resposta = await financeiroService.criarTransferenciaService(req.body, req, { tolerarUtmDesconhecida: true });
-        return res.status(resposta.status).json({ message: resposta.message, data: resposta.data });
+        // Pagamento já feito no Mercado Pago: nem a UTM nem um gclid malformado impedem o registro.
+        const resposta = await financeiroService.criarTransferenciaService(req.body, req, {
+            origem: "sync",
+            tolerarUtmDesconhecida: true,
+            tolerarGclidInvalido: true,
+        });
+        return responder(res, resposta);
     } catch (error) {
         next(error);
     }
@@ -35,7 +44,7 @@ export const listarTransferencias = async(req: Request, res: Response, next: Nex
     try {
 
         const resposta = await financeiroService.listarTransferenciaService({query: req.query});
-        return res.status(resposta.status).json({ message: resposta.message, data: resposta.data });
+        return responder(res, resposta);
 
     } catch (error) {
 
@@ -43,7 +52,36 @@ export const listarTransferencias = async(req: Request, res: Response, next: Nex
     }
 }
 
-export const patchTransferencia = async (req: Request<{ id: string }, any, Partial<ITransferencia>>, res: Response, next: NextFunction) => {
+export const listarMovimentacoes = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        responder(res, await financeiroService.listarMovimentacoesService(req.query as Record<string, unknown>));
+    } catch (error) { next(error); }
+};
+
+export const resumoFinanceiro = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        responder(res, await financeiroService.resumoFinanceiroService(req.query as Record<string, unknown>));
+    } catch (error) { next(error); }
+};
+
+export const permissoesFinanceiro = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        responder(res, await financeiroService.permissoesFinanceiroService(req.user?.id));
+    } catch (error) { next(error); }
+};
+
+export const exportarXlsx = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const { buffer, nomeArquivo } = await exportarFinanceiroXlsxService(req.query as Record<string, unknown>, req.user?.id);
+        res.setHeader("Content-Type", CONTENT_TYPE_XLSX);
+        res.setHeader("Content-Disposition", `attachment; filename="${nomeArquivo}"`);
+        // Dados pessoais: nunca em cache.
+        res.setHeader("Cache-Control", "no-store");
+        return res.status(200).send(buffer);
+    } catch (error) { next(error); }
+};
+
+export const patchTransferencia = async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
     try {
         if (!req.user) {
             return res.status(401).json({ message: "Unathorized." });
@@ -51,7 +89,7 @@ export const patchTransferencia = async (req: Request<{ id: string }, any, Parti
 
         const { id } = req.params;
         const resposta = await financeiroService.patchTransferenciaService(id, req.body, req);
-        return res.status(resposta.status).json({ message: resposta.message, data: resposta.data });
+        return responder(res, resposta);
 
     } catch (error) {
 
@@ -68,7 +106,7 @@ export const deletarTransferencia = async (req: Request<{ id: string }>, res: Re
 
         const { id } = req.params;
         const resposta = await financeiroService.deletarTransferenciaService(id);
-        return res.status(resposta.status).json({ message: resposta.message, data: resposta.data });
+        return responder(res, resposta);
     } catch (error) {
         next(error);
     }
